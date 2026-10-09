@@ -1,4 +1,8 @@
-package com.rutalimpia.solicitudes;
+package com.rutalimpia.solicitudes.controller;
+
+import com.rutalimpia.solicitudes.model.Solicitud;
+import com.rutalimpia.solicitudes.repository.SolicitudRepository;
+import com.rutalimpia.solicitudes.service.SqsPublisher;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;

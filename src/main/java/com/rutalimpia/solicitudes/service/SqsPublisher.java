@@ -1,4 +1,5 @@
-package com.rutalimpia.solicitudes;
+package com.rutalimpia.solicitudes.service;
+
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

@@ -1,4 +1,6 @@
-package com.rutalimpia.solicitudes;
+package com.rutalimpia.solicitudes.repository;
+
+import com.rutalimpia.solicitudes.model.Solicitud;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import java.util.List;

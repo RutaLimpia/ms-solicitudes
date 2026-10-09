@@ -1,4 +1,5 @@
-package com.rutalimpia.solicitudes;
+package com.rutalimpia.solicitudes.model;
+
 
 import jakarta.persistence.*;
 import java.time.LocalDateTime;
