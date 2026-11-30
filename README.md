@@ -1,49 +1,41 @@
-# RutaLimpia - Microservicios
+# RutaLimpia - Servicio de Solicitudes de Retiro
 
-4 microservicios Spring Boot (Java 21, Maven, JPA + MySQL):
+Recibe las solicitudes de los vecinos, responde con folio de inmediato y publica la solicitud en SQS para asignación asíncrona. Puerto 8082. Base de datos: `db_solicitudes` (MySQL).
 
-| Servicio        | Puerto | Base de datos     |
-|-----------------|--------|-------------------|
-| autenticacion   | 8081   | db_autenticacion  |
-| solicitudes     | 8082   | db_solicitudes    |
-| flota           | 8083   | db_flota          |
-| rutas           | 8084   | db_rutas          |
+## Endpoints públicos (vía API Gateway)
 
-## Requisitos
-- MySQL corriendo en localhost:3306 (usuario root / password root, ajustar en application.properties)
-- JDK 21+
+Todos requieren JWT. API Gateway envía la identidad en los headers `X-Usuario-Id`.
 
-## Ejecutar cada servicio
+| Método | Ruta | Descripción |
+|---|---|---|
+| POST | `/v1/solicitudes` | Body: `{direccion, tipoResiduo, horarioPreferido}`. Responde **202** con `folio`. El vecino sale del body: nunca se acepta un `vecinoId` enviado por el cliente. |
+| GET | `/v1/solicitudes` | Solo las solicitudes del usuario autenticado. |
+| GET | `/v1/solicitudes/{id}` | Solo si pertenece al usuario. Si es ajena o no existe, responde 404. |
+
+## Endpoint interno (red privada, sin ruta de gateway)
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| PUT | `/v1/solicitudes/{id}/estado` | Body: `{estado}`. Estados válidos: `PENDIENTE`, `ASIGNADA`, `REALIZADA`, `NO_REALIZADA`. Lo usa la Lambda de asignación. |
+
+## Mensaje SQS
+
+Al crear una solicitud se publica en la cola:
+
+```json
+{"solicitudId": 7, "folio": "RL-1A2B3C4D", "direccion": "Calle 1", "tipoResiduo": "VIDRIO"}
 ```
-cd autenticacion
-mvn spring-boot:run
+
+Sin `sqs.queue.url` en `application.properties`, el mensaje solo se registra en consola (modo local).
+
+## Ejecutar
+
 ```
-(igual en solicitudes, flota y rutas)
+mvn spring-boot:run   # desde la carpeta ms-solicitudes
+```
 
-## Endpoints principales
+## Pruebas
 
-### autenticacion (8081)
-- POST /auth/registro  {nombre, email, password, rol: "VECINO" | "CONDUCTOR"}
-- POST /auth/login     {email, password} -> {token, rol, nombre, id}
-
-### solicitudes (8082)
-- POST /solicitudes   {vecinoId, direccion, tipoResiduo, horarioPreferido} -> 202 + folio
-- GET  /solicitudes?vecinoId=1
-- GET  /solicitudes/{id}
-
-### flota (8083)
-- POST /flota/camiones  {patente, capacidad, conductorId, disponible}
-- GET  /flota/camiones
-- GET  /flota/camiones/disponibles
-- PUT  /flota/camiones/{id}/disponibilidad  {disponible: true|false}
-
-### rutas (8084)
-- POST /rutas/hojas  {conductorId, camionId, fecha}
-- GET  /rutas/conductor/{conductorId}/hojas
-- POST /rutas/paradas  {hojaRutaId, solicitudId, direccion, tipoResiduo}
-- GET  /rutas/hojas/{hojaRutaId}/paradas
-- PUT  /rutas/paradas/{id}/resultado  {estado: "REALIZADA" | "NO_REALIZADA"}
-
-## Notas
-- solicitudes publica un mensaje en SQS al crear la solicitud. Si `sqs.queue.url` está vacío en application.properties, solo lo registra en consola (modo local).
-- El nombre de la carpeta original "Proyecto predeterminado" impidió crear directorios de build (OneDrive/permisos), por eso el proyecto se copió a C:\Users\Diazl\rutalimpia.
+```
+mvn test
+```

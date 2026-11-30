@@ -17,17 +17,18 @@ public class SqsPublisher {
     @Value("${sqs.queue.url:}")
     private String queueUrl;
 
+    // Un solo cliente para toda la vida del servicio (antes se creaba por mensaje).
+    private final SqsClient sqs = SqsClient.builder().region(Region.US_EAST_1).build();
+
     public void publicar(String mensaje) {
         if (queueUrl == null || queueUrl.isBlank()) {
             // Sin AWS configurado (ejecución local): solo se registra en consola
             log.info("[SQS-SIMULADO] Mensaje encolado: {}", mensaje);
             return;
         }
-        try (SqsClient sqs = SqsClient.builder().region(Region.US_EAST_1).build()) {
-            sqs.sendMessage(SendMessageRequest.builder()
-                    .queueUrl(queueUrl)
-                    .messageBody(mensaje)
-                    .build());
-        }
+        sqs.sendMessage(SendMessageRequest.builder()
+                .queueUrl(queueUrl)
+                .messageBody(mensaje)
+                .build());
     }
 }

@@ -1,40 +1,32 @@
 package com.rutalimpia.solicitudes.controller;
 
+import com.rutalimpia.solicitudes.dto.SolicitudRequest;
 import com.rutalimpia.solicitudes.model.Solicitud;
-import com.rutalimpia.solicitudes.repository.SolicitudRepository;
-import com.rutalimpia.solicitudes.service.SqsPublisher;
+import com.rutalimpia.solicitudes.service.ServicioNoDisponibleException;
+import com.rutalimpia.solicitudes.service.SolicitudService;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
+// X-Usuario-Id lo pone API Gateway a partir del JWT validado por el authorizer.
 @RestController
-@RequestMapping("/solicitudes")
+@RequestMapping("/v1/solicitudes")
 public class SolicitudController {
 
-    private final SolicitudRepository repository;
-    private final SqsPublisher sqsPublisher;
+    private final SolicitudService service;
 
-    public SolicitudController(SolicitudRepository repository, SqsPublisher sqsPublisher) {
-        this.repository = repository;
-        this.sqsPublisher = sqsPublisher;
+    public SolicitudController(SolicitudService service) {
+        this.service = service;
     }
 
     @PostMapping
-    public ResponseEntity<?> crear(@RequestBody Solicitud solicitud) {
-        solicitud.setFolio("RL-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
-        solicitud.setEstado("PENDIENTE");
-        solicitud.setFechaCreacion(LocalDateTime.now());
-        Solicitud guardada = repository.save(solicitud);
-
-        // Se encola para asignación asíncrona de camión (no bloquea al vecino)
-        sqsPublisher.publicar("{\"solicitudId\": " + guardada.getId() + ", \"folio\": \"" + guardada.getFolio() + "\"}");
-
+    public ResponseEntity<?> crear(@RequestHeader("X-Usuario-Id") Long usuarioId,
+                                   @RequestBody SolicitudRequest request) {
+        Solicitud guardada = service.crear(usuarioId, request);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
                 "folio", guardada.getFolio(),
                 "estado", guardada.getEstado(),
@@ -43,14 +35,41 @@ public class SolicitudController {
     }
 
     @GetMapping
-    public List<Solicitud> listar(@RequestParam(required = false) Long vecinoId) {
-        return vecinoId != null ? repository.findByVecinoId(vecinoId) : repository.findAll();
+    public List<Solicitud> listar(@RequestHeader("X-Usuario-Id") Long usuarioId) {
+        return service.listar(usuarioId);
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<Solicitud> obtener(@PathVariable Long id) {
-        return repository.findById(id)
+    public ResponseEntity<Solicitud> obtener(@RequestHeader("X-Usuario-Id") Long usuarioId,
+                                             @PathVariable Long id) {
+        return service.obtener(id, usuarioId)
                 .map(ResponseEntity::ok)
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    // Interno: lo invoca la Lambda de asignación.
+    @PutMapping("/{id}/estado")
+    public ResponseEntity<?> actualizarEstado(@PathVariable Long id, @RequestBody Map<String, String> body) {
+        return service.actualizarEstado(id, body.get("estado"))
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    // Interno: la Lambda de asignación consulta el estado antes de asignar.
+    @GetMapping("/{id}/estado")
+    public ResponseEntity<?> estado(@PathVariable Long id) {
+        return service.estadoDe(id)
+                .<ResponseEntity<?>>map(e -> ResponseEntity.ok(Map.of("estado", e)))
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @ExceptionHandler(ServicioNoDisponibleException.class)
+    public ResponseEntity<Map<String, String>> noDisponible(ServicioNoDisponibleException e) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("error", e.getMessage()));
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, String>> estadoInvalido(IllegalArgumentException e) {
+        return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
     }
 }
