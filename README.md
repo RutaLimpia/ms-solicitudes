@@ -8,15 +8,16 @@ Todos requieren JWT. API Gateway envía la identidad en los headers `X-Usuario-I
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| POST | `/v1/solicitudes` | Body: `{direccion, tipoResiduo, horarioPreferido}`. Responde **202** con `folio`. El vecino sale del body: nunca se acepta un `vecinoId` enviado por el cliente. |
+| POST | `/v1/solicitudes` | Body: `{direccion, tipoResiduo, horarioPreferido}`. Responde **202** con `folio`. El vecino se toma del header `X-Usuario-Id`, nunca del body: no se acepta un `vecinoId` enviado por el cliente. |
 | GET | `/v1/solicitudes` | Solo las solicitudes del usuario autenticado. |
 | GET | `/v1/solicitudes/{id}` | Solo si pertenece al usuario. Si es ajena o no existe, responde 404. |
 
-## Endpoint interno (red privada, sin ruta de gateway)
+## Endpoints internos (red privada, sin ruta de gateway)
 
 | Método | Ruta | Descripción |
 |---|---|---|
 | PUT | `/v1/solicitudes/{id}/estado` | Body: `{estado}`. Estados válidos: `PENDIENTE`, `ASIGNADA`, `REALIZADA`, `NO_REALIZADA`. Lo usa la Lambda de asignación. |
+| GET | `/v1/solicitudes/{id}/estado` | Responde `{"estado": "..."}`, o 404 si no existe. La Lambda de asignación lo consulta antes de asignar. |
 
 ## Mensaje SQS
 
@@ -26,7 +27,7 @@ Al crear una solicitud se publica en la cola:
 {"solicitudId": 7, "folio": "RL-1A2B3C4D", "direccion": "Calle 1", "tipoResiduo": "VIDRIO"}
 ```
 
-Sin `sqs.queue.url` en `application.properties`, el mensaje solo se registra en consola (modo local).
+Sin la variable `SQS_QUEUE_URL` (propiedad `sqs.queue.url`), el mensaje solo se registra en consola con el prefijo `[SQS-SIMULADO]` (modo local).
 
 ## Ejecutar
 
@@ -39,3 +40,96 @@ mvn spring-boot:run   # desde la carpeta ms-solicitudes
 ```
 mvn test
 ```
+
+## Docker
+
+Requiere Docker en ejecución, con BuildKit (activo por defecto desde Docker 23). Los comandos usan la red `rutalimpia-net` y el contenedor `mysql-rl`, compartidos con los demás microservicios.
+
+Preparar la red y MySQL (una sola vez; omitir si ya existen):
+
+```
+docker network create rutalimpia-net
+docker run -d --name mysql-rl --network rutalimpia-net -e MYSQL_ROOT_PASSWORD=root -p 3308:3306 mysql:8.4
+```
+
+Construir y ejecutar (esperar antes a que MySQL acepte conexiones):
+
+```
+docker build -t rutalimpia/solicitudes:1.0 .
+docker run -d --name solicitudes --network rutalimpia-net -p 8082:8082 -e DB_URL="jdbc:mysql://mysql-rl:3306/db_solicitudes?createDatabaseIfNotExist=true" -e DB_USER=root -e DB_PASSWORD=root rutalimpia/solicitudes:1.0
+```
+
+Comprobar el estado:
+
+```
+curl http://localhost:8082/actuator/health
+docker ps   # la columna STATUS debe mostrar (healthy)
+```
+
+La clave `root` es solo para pruebas locales.
+
+### Variables de entorno
+
+| Variable | Valor por defecto | Uso |
+|---|---|---|
+| `PORT` | `8082` | Puerto HTTP. El `HEALTHCHECK` usa el mismo valor. Si se cambia, ajustar también `-p` (por ejemplo `-e PORT=9090 -p 9090:9090`). |
+| `DB_URL` | `jdbc:mysql://localhost:3307/db_solicitudes?createDatabaseIfNotExist=true` | URL JDBC. En contenedor se debe definir, porque `localhost` es el propio contenedor. |
+| `DB_USER` | `root` | Usuario de la base de datos. |
+| `DB_PASSWORD` | secret `db_password`; si no existe, vacío | Clave de la base de datos. |
+| `SHOW_SQL` | `false` | Muestra en el log las sentencias SQL. |
+| `SQS_QUEUE_URL` | vacío | URL de la cola SQS. Vacío: el mensaje solo se registra en el log (`[SQS-SIMULADO]`). |
+
+La imagen define además `JAVA_TOOL_OPTIONS` (por defecto `-XX:MaxRAMPercentage=75`), que la JVM lee automáticamente. Al redefinirla con `-e` se reemplaza el valor completo.
+
+### Publicar en una cola SQS real
+
+Hay que pasar `SQS_QUEUE_URL` y las credenciales del lab de AWS Academy: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` y `AWS_SESSION_TOKEN`. La cola debe estar en la región `us-east-1`.
+
+Definir primero las tres credenciales como variables de entorno en la terminal. Con `-e NOMBRE`, sin valor, Docker las toma de la terminal y no quedan escritas en el comando. Si el contenedor `solicitudes` ya existe, eliminarlo antes con `docker rm -f solicitudes`.
+
+```
+docker run -d --name solicitudes --network rutalimpia-net -p 8082:8082 -e DB_URL="jdbc:mysql://mysql-rl:3306/db_solicitudes?createDatabaseIfNotExist=true" -e DB_USER=root -e DB_PASSWORD=root -e SQS_QUEUE_URL="https://sqs.us-east-1.amazonaws.com/<cuenta>/<cola>" -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN rutalimpia/solicitudes:1.0
+```
+
+Las credenciales del lab son temporales: al renovarlas hay que recrear el contenedor. Si la publicación falla, el servicio responde **503** y no conserva la solicitud. No se deben guardar las credenciales en la imagen ni en el repositorio.
+
+### Docker secrets (Swarm)
+
+La aplicación carga como propiedades los archivos de `/run/secrets/` (`spring.config.import=optional:configtree:/run/secrets/`). La clave se resuelve en este orden:
+
+1. Variable de entorno `DB_PASSWORD`.
+2. Archivo `/run/secrets/db_password`.
+3. Vacío.
+
+En Swarm, crear el secret, asociarlo al servicio (`--secret db_password`) y **no** definir `DB_PASSWORD`, porque tiene prioridad:
+
+```
+printf '%s' '<clave>' | docker secret create db_password -
+```
+
+### Buenas prácticas del Dockerfile
+
+- **Multi-stage:** Maven y el JDK quedan en la etapa de build; la imagen final solo lleva el JRE y la aplicación.
+- **Caché de dependencias:** `pom.xml` se copia y resuelve (`dependency:go-offline`) antes que `src`, así un cambio de código reutiliza esa capa. Además, `RUN --mount=type=cache` conserva el repositorio de Maven entre builds sin incluirlo en la imagen.
+- **Imágenes reproducibles:** las dos imágenes base están fijadas por digest.
+- **Capas de Spring Boot:** el jar se extrae en `dependencies`, `spring-boot-loader`, `snapshot-dependencies` y `application`. Al cambiar el código solo se vuelve a publicar la última, que es pequeña.
+- **JRE Alpine:** `eclipse-temurin:21-jre-alpine` reduce el tamaño y la superficie de ataque.
+- **Usuario no root:** el proceso corre como `spring`, sin permiso de escritura sobre `/app`.
+- **Healthcheck:** consulta `/actuator/health` en el puerto `PORT`; Actuator expone solo `health` e `info`.
+- **Apagado ordenado:** el `ENTRYPOINT` está en forma exec, sin shell, por lo que `java` es el PID 1 y recibe `SIGTERM`.
+- **Memoria:** `MaxRAMPercentage=75` limita el heap según la memoria del contenedor.
+- **Contexto reducido:** `.dockerignore` deja fuera `target/`, `.git/` y archivos del IDE.
+- **Metadatos:** etiquetas OCI `title`, `description` y `source`.
+
+Los tests no se ejecutan al construir la imagen (`-DskipTests`); corresponden al pipeline.
+
+### Actualizar las imágenes base
+
+Al estar fijadas por digest, no reciben parches solas. Para actualizarlas, descargar el tag, obtener el digest y reemplazarlo en el `FROM` correspondiente:
+
+```
+docker pull eclipse-temurin:21-jre-alpine
+docker inspect --format "{{index .RepoDigests 0}}" eclipse-temurin:21-jre-alpine
+```
+
+Para la etapa de build, repetir con `maven:3.9-eclipse-temurin-21`.
