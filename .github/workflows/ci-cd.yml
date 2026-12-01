@@ -1,0 +1,199 @@
+name: CI/CD
+
+# Pipeline de ms-solicitudes: test -> build-push -> deploy.
+#   test        mvn verify; publica los reportes de surefire y un resumen de pruebas.
+#   build-push  construye la imagen y la sube a ECR con el SHA del commit como etiqueta (trazabilidad:
+#               de una imagen se llega al commit, y del commit a la imagen). Resume el escaneo de ECR.
+#   deploy      actualiza SOLO este servicio en el Swarm con aws/swarm-actualizar-servicio.sh
+#               (repositorio infraestructura): lock, espera, health y rollback automático.
+#
+# Las credenciales de AWS Learner Lab cambian en cada sesión del lab: se actualizan con
+# infraestructura/aws/actualizar-credenciales-github.sh. Sin el lab encendido, el pipeline falla.
+#
+# Decisión sobre el escaneo de ECR: los hallazgos CRITICAL se muestran como advertencia visible, pero NO
+# bloquean el pipeline. En el laboratorio no hay otro mecanismo para corregir una imagen base y un
+# bloqueo dejaría sin despliegue por una vulnerabilidad ajena al cambio. En producción conviene bloquear.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+# Un despliegue a la vez por repositorio, sin cancelar el que está en curso
+concurrency:
+  group: ci-cd-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SERVICIO: solicitudes
+  AWS_REGION: us-east-1
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: mvn verify
+        run: mvn -B verify
+
+      - name: Reportes de surefire
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Resumen de pruebas
+        if: always()
+        run: |
+          tests=0; fallidos=0; omitidos=0
+          shopt -s nullglob
+          for f in target/surefire-reports/TEST-*.xml; do
+            t=$(grep -m1 -o ' tests="[0-9]*"' "$f" | tr -dc '0-9' || true)
+            e=$(grep -m1 -o ' errors="[0-9]*"' "$f" | tr -dc '0-9' || true)
+            fa=$(grep -m1 -o ' failures="[0-9]*"' "$f" | tr -dc '0-9' || true)
+            s=$(grep -m1 -o ' skipped="[0-9]*"' "$f" | tr -dc '0-9' || true)
+            tests=$((tests + ${t:-0}))
+            fallidos=$((fallidos + ${e:-0} + ${fa:-0}))
+            omitidos=$((omitidos + ${s:-0}))
+          done
+          {
+            echo "### Pruebas de ms-$SERVICIO"
+            echo
+            echo "| Ejecutadas | Fallidas | Omitidas |"
+            echo "|---|---|---|"
+            echo "| $tests | $fallidos | $omitidos |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-push:
+    name: Build y push a ECR
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login en ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Construir y subir la imagen
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          # Sin attestations: ECR las guardaría como imágenes extra y el escaneo no las necesita
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/rutalimpia/${{ env.SERVICIO }}:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/rutalimpia/${{ env.SERVICIO }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Escaneo de ECR (no bloquea)
+        run: |
+          repo="rutalimpia/$SERVICIO"
+          {
+            echo "### Imagen de ms-$SERVICIO"
+            echo
+            echo "- Etiqueta: \`$GITHUB_SHA\`"
+            echo "- Repositorio ECR: \`$repo\`"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if ! aws ecr wait image-scan-complete --repository-name "$repo" --image-id "imageTag=$GITHUB_SHA"; then
+            echo "::warning title=Escaneo de ECR::El escaneo de $repo:$GITHUB_SHA no terminó. No se bloquea el pipeline."
+            echo "El escaneo de ECR no terminó a tiempo." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          conteo="$(aws ecr describe-image-scan-findings --repository-name "$repo" --image-id "imageTag=$GITHUB_SHA" \
+            --query 'imageScanFindings.findingSeverityCounts' --output json)"
+          critical="$(jq -r '.CRITICAL // 0' <<<"$conteo")"
+          {
+            echo "#### Hallazgos del escaneo"
+            echo
+            echo "| CRITICAL | HIGH | MEDIUM | LOW |"
+            echo "|---|---|---|---|"
+            echo "| $critical | $(jq -r '.HIGH // 0' <<<"$conteo") | $(jq -r '.MEDIUM // 0' <<<"$conteo") | $(jq -r '.LOW // 0' <<<"$conteo") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$critical" -gt 0 ]; then
+            detalle="$(aws ecr describe-image-scan-findings --repository-name "$repo" --image-id "imageTag=$GITHUB_SHA" \
+              --query "imageScanFindings.findings[?severity=='CRITICAL'].[name,attributes[?key=='package_name']|[0].value]" --output text | tr '\t\n' ' ;' )"
+            echo "::warning title=ECR: $critical hallazgo(s) CRITICAL en $SERVICIO::$detalle (no bloquea el pipeline)"
+          fi
+
+  deploy:
+    name: Deploy en el Swarm
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+      url: ${{ steps.api.outputs.url }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: URL pública del API
+        id: api
+        run: |
+          url="$(aws cloudformation describe-stacks --stack-name rutalimpia-api \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue | [0]" --output text)"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # Los scripts de despliegue viven en el repositorio de infraestructura (público)
+      - uses: actions/checkout@v4
+        with:
+          repository: RutaLimpia/infraestructura
+          ref: main
+          path: infra
+
+      - name: Actualizar el servicio en el Swarm
+        run: bash infra/aws/swarm-actualizar-servicio.sh "$SERVICIO" "$GITHUB_SHA"
+
+      - name: Resumen del despliegue
+        if: success()
+        run: |
+          estado="$(bash infra/aws/swarm-comando.sh "docker service ls --filter name=rutalimpia_$SERVICIO --format '{{.Replicas}} {{.Image}}'" | tail -n 1)"
+          {
+            echo "### Despliegue de ms-$SERVICIO"
+            echo
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Servicio | \`rutalimpia_$SERVICIO\` |"
+            echo "| Tag | \`$GITHUB_SHA\` |"
+            echo "| Commit | [\`${GITHUB_SHA::7}\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA) |"
+            echo "| Imagen desplegada | \`${estado#* }\` |"
+            echo "| Réplicas | ${estado%% *} |"
+            echo "| API | ${{ steps.api.outputs.url }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

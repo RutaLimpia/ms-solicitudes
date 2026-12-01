@@ -22,6 +22,10 @@ RUN cp target/*.jar app.jar \
 # eclipse-temurin:21-jre-alpine
 FROM eclipse-temurin@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 
+# La imagen base trae paquetes de Alpine desactualizados (zlib y openssl, hallazgos del escaneo
+# de ECR). Se actualizan al construir: el digest fija la imagen base, no sus paquetes
+RUN apk upgrade --no-cache
+
 LABEL org.opencontainers.image.title="ms-solicitudes" \
       org.opencontainers.image.description="RutaLimpia: solicitudes de retiro de los vecinos" \
       org.opencontainers.image.source="https://github.com/RutaLimpia/ms-solicitudes"

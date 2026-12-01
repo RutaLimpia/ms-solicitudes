@@ -1,5 +1,7 @@
 # RutaLimpia - Servicio de Solicitudes de Retiro
 
+[![CI/CD](https://github.com/RutaLimpia/ms-solicitudes/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/RutaLimpia/ms-solicitudes/actions/workflows/ci-cd.yml)
+
 Recibe las solicitudes de los vecinos, responde con folio de inmediato y publica la solicitud en SQS para asignación asíncrona. Puerto 8082. Base de datos: `db_solicitudes` (MySQL).
 
 ## Endpoints públicos (vía API Gateway)
@@ -133,3 +135,33 @@ docker inspect --format "{{index .RepoDigests 0}}" eclipse-temurin:21-jre-alpine
 ```
 
 Para la etapa de build, repetir con `maven:3.9-eclipse-temurin-21`.
+
+Los paquetes de Alpine de la imagen final se actualizan al construir (`RUN apk upgrade --no-cache`): el digest fija la imagen base, no sus paquetes. Se agregó porque el escaneo de ECR marcó `zlib` (CRITICAL) y `openssl` (HIGH) en la imagen base fijada, cuando Alpine ya publicaba las versiones corregidas (`zlib 1.4-r0` y `openssl 3.5.10-r0`, que son las que trae la imagen). A cambio, dos construcciones del mismo código pueden diferir si Alpine publica paquetes nuevos entre una y otra.
+
+## CI/CD
+
+Pipeline: [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml). Se ejecuta con cada push a `main` (salvo que solo cambien archivos `.md`) o a mano desde la pestaña Actions. Despliega **solo este servicio**, sin tocar a los demás.
+
+```
+ push a main
+     │
+     ▼
+ ┌────────────────┐    ┌──────────────────────┐    ┌────────────────────────────────┐
+ │ test           │───►│ build-push           │───►│ deploy                         │
+ │ mvn verify     │    │ imagen → ECR         │    │ swarm-actualizar-servicio.sh   │
+ │ reportes       │    │ tag = SHA del commit │    │ lock · espera · health         │
+ │ surefire       │    │ escaneo de ECR       │    │ rollback automático            │
+ └────────────────┘    └──────────────────────┘    │ tag desplegado → SSM           │
+                                                   └────────────────────────────────┘
+```
+
+| Etapa | Qué hace |
+|---|---|
+| `test` | `mvn -B verify` con Java 21. Publica los reportes de surefire como artefacto y un resumen de pruebas (ejecutadas, fallidas y omitidas). |
+| `build-push` | Construye la imagen (`linux/amd64`, caché de GitHub Actions) y la sube a ECR (`rutalimpia/solicitudes`) con el **SHA completo del commit** y `latest`, con la etiqueta `org.opencontainers.image.revision`. Espera el escaneo de ECR y resume los hallazgos por severidad. |
+| `deploy` | Descarga los scripts de [`infraestructura`](https://github.com/RutaLimpia/infraestructura) y ejecuta `swarm-actualizar-servicio.sh solicitudes <sha>`: lock para que dos despliegues no choquen, `docker service update` con `start-first`, espera, comprobación de `/actuator/health` y registro del tag en `/rutalimpia/tag/solicitudes`. Se ejecuta en el entorno `dev` de GitHub, que muestra la URL del API. |
+
+- **Credenciales de AWS:** los secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` y `AWS_SESSION_TOKEN` son de la organización y **cambian en cada sesión del Learner Lab**. Al iniciar el lab, desde `infraestructura`: `bash aws/actualizar-credenciales-github.sh`. Sin el lab encendido y los secrets al día, el pipeline falla.
+- **Trazabilidad:** del commit a la imagen (tag = SHA), de la imagen al commit (etiqueta OCI) y de ambos a lo que corre en el Swarm (`aws ssm get-parameter --name /rutalimpia/tag/solicitudes`). Cada ejecución deja un resumen con el servicio, el tag, el commit, la imagen y las réplicas.
+- **Escaneo de ECR:** los hallazgos CRITICAL se muestran como advertencia visible, pero **no bloquean** el pipeline (decisión documentada en el workflow y en el README de infraestructura).
+- **Si la actualización falla:** Swarm revierte solo, el job termina en error y `/rutalimpia/tag/solicitudes` conserva la versión anterior. Para volver a una versión: `bash aws/swarm-actualizar-servicio.sh solicitudes <tag anterior>`.
