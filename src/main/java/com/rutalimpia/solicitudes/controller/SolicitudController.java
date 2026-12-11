@@ -2,6 +2,7 @@ package com.rutalimpia.solicitudes.controller;
 
 import com.rutalimpia.solicitudes.dto.SolicitudRequest;
 import com.rutalimpia.solicitudes.model.Solicitud;
+import com.rutalimpia.solicitudes.service.EstadoConflictoException;
 import com.rutalimpia.solicitudes.service.ServicioNoDisponibleException;
 import com.rutalimpia.solicitudes.service.SolicitudService;
 
@@ -47,7 +48,16 @@ public class SolicitudController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    // Interno: lo invoca la Lambda de asignación.
+    // Borrado lógico: la solicitud queda CANCELADA. 409 si ya fue asignada o atendida.
+    @DeleteMapping("/{id}")
+    public ResponseEntity<?> cancelar(@RequestHeader("X-Usuario-Id") Long usuarioId,
+                                      @PathVariable Long id) {
+        return service.cancelar(id, usuarioId)
+                .map(s -> ResponseEntity.noContent().build())
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    // Interno: lo invocan la Lambda de asignación y Rutas. 409 si el vecino ya la canceló.
     @PutMapping("/{id}/estado")
     public ResponseEntity<?> actualizarEstado(@PathVariable Long id, @RequestBody Map<String, String> body) {
         return service.actualizarEstado(id, body.get("estado"))
@@ -66,6 +76,11 @@ public class SolicitudController {
     @ExceptionHandler(ServicioNoDisponibleException.class)
     public ResponseEntity<Map<String, String>> noDisponible(ServicioNoDisponibleException e) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("error", e.getMessage()));
+    }
+
+    @ExceptionHandler(EstadoConflictoException.class)
+    public ResponseEntity<Map<String, String>> estadoEnConflicto(EstadoConflictoException e) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
