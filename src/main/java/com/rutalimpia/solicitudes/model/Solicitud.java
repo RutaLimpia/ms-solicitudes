@@ -15,7 +15,7 @@ public class Solicitud {
     private String direccion;
     private String tipoResiduo;
     private String horarioPreferido;
-    private String estado; // PENDIENTE, ASIGNADA, REALIZADA, NO_REALIZADA
+    private String estado; // PENDIENTE, ASIGNADA, REALIZADA, NO_REALIZADA, CANCELADA
     private LocalDateTime fechaCreacion;
 
     public Long getId() { return id; }

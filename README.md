@@ -13,13 +13,18 @@ Todos requieren JWT. API Gateway envía la identidad en los headers `X-Usuario-I
 | POST | `/v1/solicitudes` | Body: `{direccion, tipoResiduo, horarioPreferido}`. Responde **202** con `folio`. El vecino se toma del header `X-Usuario-Id`, nunca del body: no se acepta un `vecinoId` enviado por el cliente. |
 | GET | `/v1/solicitudes` | Solo las solicitudes del usuario autenticado. |
 | GET | `/v1/solicitudes/{id}` | Solo si pertenece al usuario. Si es ajena o no existe, responde 404. |
+| DELETE | `/v1/solicitudes/{id}` | Cancela la solicitud (borrado lógico: la fila se conserva con estado `CANCELADA`). Responde **204** sin cuerpo; repetirlo también responde 204. Si está `ASIGNADA`, `REALIZADA` o `NO_REALIZADA`, responde **409** con `{"error": "..."}`. Si es ajena o no existe, 404. |
 
 ## Endpoints internos (red privada, sin ruta de gateway)
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| PUT | `/v1/solicitudes/{id}/estado` | Body: `{estado}`. Estados válidos: `PENDIENTE`, `ASIGNADA`, `REALIZADA`, `NO_REALIZADA`. Lo usa la Lambda de asignación. |
+| PUT | `/v1/solicitudes/{id}/estado` | Body: `{estado}`. Estados válidos: `PENDIENTE`, `ASIGNADA`, `REALIZADA`, `NO_REALIZADA`, `CANCELADA`. Lo usan la Lambda de asignación y `ms-rutas`. Si la solicitud ya está `CANCELADA`, responde **409** y no la modifica. |
 | GET | `/v1/solicitudes/{id}/estado` | Responde `{"estado": "..."}`, o 404 si no existe. La Lambda de asignación lo consulta antes de asignar. |
+
+## Cancelación y asignación simultáneas
+
+El mensaje de SQS no se retira al cancelar: la Lambda consulta el estado antes de asignar y omite las solicitudes que no están `PENDIENTE`. Si ambas operaciones coinciden, la cancelación y el cambio de estado leen la fila con bloqueo (`SELECT ... FOR UPDATE`) dentro de una transacción, y se ejecutan una después de la otra: si gana la cancelación, la Lambda recibe 409; si gana la asignación, el vecino recibe 409.
 
 ## Mensaje SQS
 
